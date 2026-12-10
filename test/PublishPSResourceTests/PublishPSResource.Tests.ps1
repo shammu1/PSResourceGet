@@ -439,13 +439,102 @@ Describe "Test Publish-PSResource" -tags 'CI' {
         $expectedNuspecContents.Contains($tags) | Should Be $true
     }
 #>
-    It "Publish a module to PSGallery without -APIKey, should throw" {
-        $version = "1.0.0"
-        New-ModuleManifest -Path (Join-Path -Path $script:PublishModuleBase -ChildPath "$script:PublishModuleName.psd1") -ModuleVersion $version -Description "$script:PublishModuleName module"
+    It "Reject both -ApiKey and -Token with -<SourceParameter>" -TestCases @(
+        @{ SourceParameter = 'Path' }
+        @{ SourceParameter = 'NupkgPath' }
+    ) {
+        param($SourceParameter)
 
-        Publish-PSResource -Path $script:PublishModuleBase -Repository PSGallery -ErrorAction SilentlyContinue
+        $publishParameters = @{ $SourceParameter = 'unused' }
+        { Publish-PSResource @publishParameters -ApiKey 'test-key' -Token 'test-token' -ErrorAction Stop } |
+            Should -Throw -ErrorId 'AmbiguousParameterSet,Microsoft.PowerShell.PSResourceGet.Cmdlets.PublishPSResource'
+    }
 
-        $Error[0].FullyQualifiedErrorId | Should -be "401ApiKeyError,Microsoft.PowerShell.PSResourceGet.Cmdlets.PublishPSResource"
+    It "Reject an invalid -Token (<Description>) before publishing" -TestCases @(
+        @{ Description = 'null'; Token = $null }
+        @{ Description = 'empty'; Token = '' }
+        @{ Description = 'whitespace'; Token = '   ' }
+    ) {
+        param($Token)
+
+        { Publish-PSResource -Path $script:PublishModuleBase -Token $Token -ErrorAction Stop } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError,Microsoft.PowerShell.PSResourceGet.Cmdlets.PublishPSResource'
+    }
+
+    It "Publish using -<AuthenticationParameter> with -<SourceParameter> (<Value>)" -TestCases @(
+        @{ AuthenticationParameter = 'Token'; SourceParameter = 'Path'; Value = 'test-token' }
+        @{ AuthenticationParameter = 'Token'; SourceParameter = 'NupkgPath'; Value = 'test-token' }
+        @{ AuthenticationParameter = 'ApiKey'; SourceParameter = 'Path'; Value = 'test-key' }
+        @{ AuthenticationParameter = 'ApiKey'; SourceParameter = 'NupkgPath'; Value = 'test-key' }
+    ) {
+        param($AuthenticationParameter, $SourceParameter, $Value)
+
+        New-ModuleManifest -Path (Join-Path $script:PublishModuleBase "$script:PublishModuleName.psd1") -ModuleVersion '1.0.0' -Description 'Authentication test module'
+        $publishParameters = @{ $AuthenticationParameter = $Value }
+        if ($SourceParameter -eq 'NupkgPath') {
+            Compress-PSResource -Path $script:PublishModuleBase -DestinationPath $script:destinationPath -ErrorAction Stop
+            $publishParameters.NupkgPath = Join-Path $script:destinationPath "$script:PublishModuleName.1.0.0.nupkg"
+        }
+        else {
+            $publishParameters.Path = $script:PublishModuleBase
+        }
+
+        $portListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $portListener.Start()
+        $port = $portListener.LocalEndpoint.Port
+        $portListener.Stop()
+
+        $repositoryUri = "http://localhost:$port/"
+        $repositoryName = "PublishAuth-$([guid]::NewGuid())"
+        $listener = [System.Net.HttpListener]::new()
+        $listener.Prefixes.Add($repositoryUri)
+        $server = [powershell]::Create()
+        try {
+            $listener.Start()
+            $null = $server.AddScript({
+                param($Listener)
+                try {
+                    $pendingRequest = $Listener.GetContextAsync()
+                    if (!$pendingRequest.Wait(15000)) {
+                        throw 'Timed out waiting for a publish request.'
+                    }
+                    $context = $pendingRequest.GetAwaiter().GetResult()
+                    $context.Request.InputStream.CopyTo([System.IO.Stream]::Null)
+                    [pscustomobject]@{
+                        ApiKey = $context.Request.Headers['X-NuGet-ApiKey']
+                        Authorization = $context.Request.Headers['Authorization']
+                        Method = $context.Request.HttpMethod
+                    }
+                    $context.Response.StatusCode = 201
+                    $context.Response.Close()
+                }
+                finally {
+                    $Listener.Stop()
+                }
+            }).AddArgument($listener)
+            $serverTask = $server.BeginInvoke()
+            Register-PSResourceRepository -Name $repositoryName -Uri $repositoryUri -ApiVersion V2 -Trusted -ErrorAction Stop
+
+            Publish-PSResource @publishParameters -Repository $repositoryName -ErrorAction Stop
+
+            $request = $server.EndInvoke($serverTask)
+            $server.Streams.Error | Should -BeNullOrEmpty
+            $request.Method | Should -Be 'PUT'
+            if ($AuthenticationParameter -eq 'Token') {
+                $request.Authorization | Should -BeExactly "Bearer $Value"
+                $request.ApiKey | Should -BeNullOrEmpty
+            }
+            else {
+                $request.ApiKey | Should -BeExactly $Value
+                $request.Authorization | Should -BeNullOrEmpty
+            }
+        }
+        finally {
+            $listener.Close()
+            $server.Stop()
+            $server.Dispose()
+            Unregister-PSResourceRepository -Name $repositoryName -ErrorAction SilentlyContinue
+        }
     }
 
     It "Publish a module to PSGallery using incorrect API key, should throw" {

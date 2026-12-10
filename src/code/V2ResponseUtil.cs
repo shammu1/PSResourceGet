@@ -72,22 +72,19 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
         #region V2 Specific Methods
 
         public XmlNode[] ConvertResponseToXML(string httpResponse) {
-            NuGetVersion emptyVersion = new NuGetVersion("0.0.0.0");
-            NuGetVersion firstVersion = emptyVersion;
-            NuGetVersion lastVersion = emptyVersion;
-            bool shouldFixOrder = true;
-
             //Create the XmlDocument.
             XmlDocument doc = new XmlDocument();
             doc.LoadXml(httpResponse);
 
             XmlNodeList entryNode = doc.GetElementsByTagName("entry");
 
-            XmlNode[] nodes = new XmlNode[entryNode.Count];
+            // Create list to store nodes with their versions for proper sorting
+            var nodesWithVersions = new List<(XmlNode node, NuGetVersion version)>();
             for (int i = 0; i < entryNode.Count; i++) 
             {
                 XmlNode node = entryNode[i];
-                nodes[i] = node;
+                // nodes[i] = node;
+                NuGetVersion parsedVersion = null;
                 var entryChildNodes = node.ChildNodes;
                 foreach (XmlElement childNode in entryChildNodes)
                 {
@@ -101,38 +98,25 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
                             var propertyValue = propertyChild.InnerText;
                             if (propertyKey.Equals("NormalizedVersion"))
                             {
-                                if (!NuGetVersion.TryParse(propertyValue, out NuGetVersion parsedNormalizedVersion))
-                                {
-                                    // if a version couldn't be parsed, keep ordering as is.
-                                    shouldFixOrder = false;
-                                }
-
-                                if (i == 0)
-                                {
-                                    firstVersion = parsedNormalizedVersion;
-                                }
-                                else
-                                {
-                                    // later version element
-                                    lastVersion = parsedNormalizedVersion;
-                                }
-
-                                break; // don't care about rest of the childNode's properties
+                                NuGetVersion.TryParse(propertyValue, out parsedVersion);
+                                break;
                             }
+                                
                         }
 
-                        break; // don't care about rest of the childNode's keys
+                        break; // don't care about rest of the childNode's properties
                     }
                 }
+                nodesWithVersions.Add((node, parsedVersion));               
             }
+            // Sort by version in descending order (highest to lowest)
+            // Nodes without valid versions will be placed at the end
+            var sortedNodes = nodesWithVersions
+                .OrderByDescending(x => x.version ?? new NuGetVersion("0.0.0"))
+                .Select(x => x.node)
+                .ToArray();
 
-            // order the array in descending order if not already.
-            if (shouldFixOrder && firstVersion.CompareTo(lastVersion) < 0)
-            {
-                nodes = nodes.Reverse().ToArray();
-            }
-
-            return nodes;
+            return sortedNodes;
         }
 
         #endregion

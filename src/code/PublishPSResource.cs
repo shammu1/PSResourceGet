@@ -15,6 +15,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
     /// </summary>
     [Cmdlet(VerbsData.Publish,
         "PSResource",
+        DefaultParameterSetName = PathParameterSet,
         SupportsShouldProcess = true)]
     [Alias("pbres")]
     public sealed class PublishPSResource : PSCmdlet, IDynamicParameters
@@ -23,14 +24,26 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
 
         private const string PathParameterSet = "PathParameterSet";
         private const string NupkgPathParameterSet = "NupkgPathParameterSet";
+        private const string PathTokenParameterSet = "PathTokenParameterSet";
+        private const string NupkgPathTokenParameterSet = "NupkgPathTokenParameterSet";
         private ContainerRegistryDynamicParameters _pkgPrefix;
 
         /// <summary>
         /// Specifies the API key that you want to use to publish a module to the online gallery.
         /// </summary>
-        [Parameter]
+        [Parameter(ParameterSetName = PathParameterSet)]
+        [Parameter(ParameterSetName = NupkgPathParameterSet)]
         [ValidateNotNullOrEmpty]
         public string ApiKey { get; set; }
+
+        /// <summary>
+        /// Specifies an Entra access token without the Bearer prefix for non-interactive publishing.
+        /// </summary>
+        [Parameter(Mandatory = true, ParameterSetName = PathTokenParameterSet)]
+        [Parameter(Mandatory = true, ParameterSetName = NupkgPathTokenParameterSet)]
+        [ValidateNotNullOrEmpty]
+        [ValidatePattern(@"\S")]
+        public string Token { get; set; }
 
         /// <summary>
         /// Specifies the repository to publish to.
@@ -45,6 +58,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
         /// Specifies a path to one or more locations. Wildcards are permitted. The default location is the current directory (.).
         /// </summary>
         [Parameter (Mandatory = true, Position = 0, ParameterSetName = PathParameterSet, HelpMessage = "Path to the resource to be published.")]
+        [Parameter(Mandatory = true, Position = 0, ParameterSetName = PathTokenParameterSet, HelpMessage = "Path to the resource to be published.")]
         [ValidateNotNullOrEmpty]
         public string Path { get; set; }
 
@@ -114,6 +128,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
         }
 
         [Parameter(Mandatory = true, ParameterSetName = NupkgPathParameterSet, HelpMessage = "Path to the resource to be published.")]
+        [Parameter(Mandatory = true, ParameterSetName = NupkgPathTokenParameterSet, HelpMessage = "Path to the resource to be published.")]
         [ValidateNotNullOrEmpty]
         public string NupkgPath { get; set; }
 
@@ -165,6 +180,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
                 this,
                 Credential,
                 ApiKey,
+                Token,
                 Path,
                 DestinationPath,
                 SkipModuleManifestValidate,

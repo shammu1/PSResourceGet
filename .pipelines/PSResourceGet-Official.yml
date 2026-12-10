@@ -304,11 +304,14 @@ extends:
           inputs:
           - input: pipelineArtifact
             artifactName: drop_stagebuild_nupkg
+          - input: pipelineArtifact
+            artifactName: drop_stagebuild_jobbuild
         pool:
           type: release
           os: windows
         variables:
           ob_outputDirectory: '$(Build.ArtifactStagingDirectory)/ONEBRANCH_ARTIFACT'
+          publisherManifest: '$(Pipeline.Workspace)\PSGalleryPublisher\Microsoft.PowerShell.PSResourceGet\Microsoft.PowerShell.PSResourceGet.psd1'
         steps:
         - task: PowerShell@2
           inputs:
@@ -317,10 +320,92 @@ extends:
               Get-ChildItem "$(Pipeline.Workspace)/" -Recurse
           displayName: Find signed Nupkg
 
-        - task: NuGetCommand@2
-          displayName: Push PowerShellGet module artifacts to PSGallery feed
+        - task: DownloadPipelineArtifact@2
+          displayName: Download built publishing client
           inputs:
-            command: push
-            packagesToPush: '$(Pipeline.Workspace)\PSResourceGet\signed\PublishedNupkg\Microsoft.PowerShell.PSResourceGet.*.nupkg'
-            nuGetFeedType: external
-            publishFeedCredentials: PSGet-PSGalleryPush
+            buildType: current
+            artifactName: drop_stagebuild_jobbuild
+            targetPath: '$(Pipeline.Workspace)\PSGalleryPublisher'
+
+        - task: AzurePowerShell@5
+          name: acquireToken
+          displayName: Acquire short-lived PSGallery token
+          inputs:
+            azureSubscription: PSGet-PSGalleryPushEntra
+            azurePowerShellVersion: LatestVersion
+            pwsh: true
+            errorActionPreference: stop
+            ScriptType: InlineScript
+            Inline: |
+              try {
+                $accessToken = Get-AzAccessToken -ResourceUrl 'api://d53deec6-b5c5-4953-8d80-73d001fd31e5' -AsSecureString -ErrorAction Stop
+                if ($null -eq $accessToken.Token -or $accessToken.Token.Length -eq 0) {
+                  throw 'Entra authentication returned an empty access token.'
+                }
+                $token = ConvertFrom-SecureString -SecureString $accessToken.Token -AsPlainText
+                if ([string]::IsNullOrWhiteSpace($token)) {
+                  throw 'Entra authentication returned an empty access token.'
+                }
+                Write-Host "##vso[task.setsecret]$token"
+
+                $expiresOn = $accessToken.ExpiresOn.ToUniversalTime()
+                if ($expiresOn -le [DateTimeOffset]::UtcNow.AddMinutes(15)) {
+                  throw 'The access token has less than 15 minutes remaining. Rerun authentication to acquire a fresh token.'
+                }
+                Write-Host "##vso[task.setvariable variable=psGalleryAccessToken;isSecret=true;isReadOnly=true]$token"
+                Write-Host "##vso[task.setvariable variable=psGalleryTokenExpiresOn;isReadOnly=true]$($expiresOn.ToString('o'))"
+              }
+              finally {
+                Remove-Variable -Name token, accessToken -ErrorAction SilentlyContinue
+              }
+
+        - task: PowerShell@2
+          displayName: Publish PowerShellGet module artifacts to PSGallery via Entra token
+          env:
+            PSGALLERY_ACCESS_TOKEN: $(psGalleryAccessToken)
+            PSGALLERY_TOKEN_EXPIRES_ON: $(psGalleryTokenExpiresOn)
+          inputs:
+            targetType: inline
+            pwsh: true
+            errorActionPreference: stop
+            script: |
+              try {
+                $token = $env:PSGALLERY_ACCESS_TOKEN
+                if ([string]::IsNullOrWhiteSpace($token) -or $token.StartsWith('$(')) {
+                  throw 'The release stage did not supply a PSGallery access token.'
+                }
+                Write-Host "##vso[task.setsecret]$token"
+
+                $expiresOn = [DateTimeOffset]::MinValue
+                if (-not [DateTimeOffset]::TryParse($env:PSGALLERY_TOKEN_EXPIRES_ON, [ref]$expiresOn)) {
+                  throw 'The release stage did not supply a valid token expiration time.'
+                }
+                if ($expiresOn -le [DateTimeOffset]::UtcNow.AddMinutes(15)) {
+                  throw 'The PSGallery token is expired or has less than 15 minutes remaining. Re-run the release stage to acquire a fresh token.'
+                }
+
+                $publisherManifest = '$(publisherManifest)'
+                if (-not (Test-Path -LiteralPath $publisherManifest)) {
+                  throw "Built PSResourceGet publishing client not found: $publisherManifest"
+                }
+                if (Get-Module -Name Microsoft.PowerShell.PSResourceGet) {
+                  throw 'PSResourceGet is already loaded. The built publishing client requires a fresh task process.'
+                }
+                $publisherModule = Import-Module -Name $publisherManifest -PassThru -ErrorAction Stop
+                $publishCommand = Get-Command -Name Publish-PSResource -Module $publisherModule.Name -ErrorAction Stop
+                if ($publishCommand.Module.ModuleBase -ne $publisherModule.ModuleBase) {
+                  throw 'Publish-PSResource did not resolve to the built publishing client.'
+                }
+
+                $packages = @(Get-ChildItem -LiteralPath '$(Pipeline.Workspace)\PSResourceGet\signed\PublishedNupkg' -Filter 'Microsoft.PowerShell.PSResourceGet.*.nupkg' -File -ErrorAction Stop)
+                if ($packages.Count -ne 1) {
+                  throw "Expected exactly one PSResourceGet package, found $($packages.Count)."
+                }
+
+                Microsoft.PowerShell.PSResourceGet\Register-PSResourceRepository -Name PSGallery -Uri 'https://www.powershellgallery.com/api/v2' -Trusted -Force -ErrorAction Stop
+                & $publishCommand -NupkgPath $packages[0].FullName -Repository PSGallery -Token $token -ErrorAction Stop
+              }
+              finally {
+                Remove-Variable -Name token -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath Env:\PSGALLERY_ACCESS_TOKEN -ErrorAction SilentlyContinue
+              }
