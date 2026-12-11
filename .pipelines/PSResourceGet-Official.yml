@@ -276,14 +276,10 @@ extends:
             Get-ChildItem "$(ob_outputDirectory)" -Recurse
           displayName: Find Signed Nupkg
 
-    - stage: release
-      displayName: Release PSResourceGet
+    - stage: approval
+      displayName: Approve PSGallery release
       dependsOn: stagebuild
-      variables:
-        version: $[ stageDependencies.build.main.outputs['package.version'] ]
-        drop: $(Pipeline.Workspace)/drop_stagebuild_nupkg
-        ob_release_environment: 'Production'
-
+      condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
       jobs:
       - job: validation
         displayName: Manual validation
@@ -297,39 +293,24 @@ extends:
             instructions: Please validate the release
             timeoutInMinutes: 1440
 
-      - job: PSGalleryPublish
-        displayName: Publish to PSGallery
-        dependsOn: validation
-        templateContext:
-          inputs:
-          - input: pipelineArtifact
-            artifactName: drop_stagebuild_nupkg
-          - input: pipelineArtifact
-            artifactName: drop_stagebuild_jobbuild
+    - stage: authenticate
+      displayName: Acquire PSGallery access token
+      dependsOn: approval
+      condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+      jobs:
+      - job: tokenBroker
+        displayName: Acquire UAMI token only
         pool:
-          type: release
-          os: windows
+          type: windows
         variables:
-          ob_outputDirectory: '$(Build.ArtifactStagingDirectory)/ONEBRANCH_ARTIFACT'
-          publisherManifest: '$(Pipeline.Workspace)\PSGalleryPublisher\Microsoft.PowerShell.PSResourceGet\Microsoft.PowerShell.PSResourceGet.psd1'
+          ob_outputDirectory: '$(Build.ArtifactStagingDirectory)\ONEBRANCH_ARTIFACT'
+          ob_signing_setup_enabled: false
+          ob_sdl_codeql_compiled_enabled: false
+          ob_sdl_sbom_enabled: false
         steps:
-        - task: PowerShell@2
-          inputs:
-            targetType: 'inline'
-            script: |
-              Get-ChildItem "$(Pipeline.Workspace)/" -Recurse
-          displayName: Find signed Nupkg
-
-        - task: DownloadPipelineArtifact@2
-          displayName: Download built publishing client
-          inputs:
-            buildType: current
-            artifactName: drop_stagebuild_jobbuild
-            targetPath: '$(Pipeline.Workspace)\PSGalleryPublisher'
-
         - task: AzurePowerShell@5
           name: acquireToken
-          displayName: Acquire short-lived PSGallery token
+          displayName: Export short-lived PSGallery token
           inputs:
             azureSubscription: PSGet-PSGalleryPushEntra
             azurePowerShellVersion: LatestVersion
@@ -352,12 +333,54 @@ extends:
                 if ($expiresOn -le [DateTimeOffset]::UtcNow.AddMinutes(15)) {
                   throw 'The access token has less than 15 minutes remaining. Rerun authentication to acquire a fresh token.'
                 }
-                Write-Host "##vso[task.setvariable variable=psGalleryAccessToken;isSecret=true;isReadOnly=true]$token"
-                Write-Host "##vso[task.setvariable variable=psGalleryTokenExpiresOn;isReadOnly=true]$($expiresOn.ToString('o'))"
+                Write-Host "##vso[task.setvariable variable=psGalleryAccessToken;isOutput=true;isSecret=true;isReadOnly=true]$token"
+                Write-Host "##vso[task.setvariable variable=psGalleryTokenExpiresOn;isOutput=true;isReadOnly=true]$($expiresOn.ToString('o'))"
               }
               finally {
                 Remove-Variable -Name token, accessToken -ErrorAction SilentlyContinue
               }
+
+    - stage: release
+      displayName: Release PSResourceGet
+      dependsOn:
+      - stagebuild
+      - authenticate
+      condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+      variables:
+        version: $[ stageDependencies.build.main.outputs['package.version'] ]
+        drop: $(Pipeline.Workspace)/drop_stagebuild_nupkg
+        ob_release_environment: 'Production'
+      jobs:
+      - job: PSGalleryPublish
+        displayName: Publish to PSGallery
+        templateContext:
+          inputs:
+          - input: pipelineArtifact
+            artifactName: drop_stagebuild_nupkg
+          - input: pipelineArtifact
+            artifactName: drop_stagebuild_jobbuild
+        pool:
+          type: release
+          os: windows
+        variables:
+          ob_outputDirectory: '$(Build.ArtifactStagingDirectory)/ONEBRANCH_ARTIFACT'
+          publisherManifest: '$(Pipeline.Workspace)\PSGalleryPublisher\Microsoft.PowerShell.PSResourceGet\Microsoft.PowerShell.PSResourceGet.psd1'
+          psGalleryAccessToken: $[ stageDependencies.authenticate.tokenBroker.outputs['acquireToken.psGalleryAccessToken'] ]
+          psGalleryTokenExpiresOn: $[ stageDependencies.authenticate.tokenBroker.outputs['acquireToken.psGalleryTokenExpiresOn'] ]
+        steps:
+        - task: PowerShell@2
+          inputs:
+            targetType: 'inline'
+            script: |
+              Get-ChildItem "$(Pipeline.Workspace)/" -Recurse
+          displayName: Find signed Nupkg
+
+        - task: DownloadPipelineArtifact@2
+          displayName: Download built publishing client
+          inputs:
+            buildType: current
+            artifactName: drop_stagebuild_jobbuild
+            targetPath: '$(Pipeline.Workspace)\PSGalleryPublisher'
 
         - task: PowerShell@2
           displayName: Publish PowerShellGet module artifacts to PSGallery via Entra token
@@ -372,16 +395,16 @@ extends:
               try {
                 $token = $env:PSGALLERY_ACCESS_TOKEN
                 if ([string]::IsNullOrWhiteSpace($token) -or $token.StartsWith('$(')) {
-                  throw 'The release stage did not supply a PSGallery access token.'
+                  throw 'The authentication stage did not supply a PSGallery access token.'
                 }
                 Write-Host "##vso[task.setsecret]$token"
 
                 $expiresOn = [DateTimeOffset]::MinValue
                 if (-not [DateTimeOffset]::TryParse($env:PSGALLERY_TOKEN_EXPIRES_ON, [ref]$expiresOn)) {
-                  throw 'The release stage did not supply a valid token expiration time.'
+                  throw 'The authentication stage did not supply a valid token expiration time.'
                 }
                 if ($expiresOn -le [DateTimeOffset]::UtcNow.AddMinutes(15)) {
-                  throw 'The PSGallery token is expired or has less than 15 minutes remaining. Re-run the release stage to acquire a fresh token.'
+                  throw 'The PSGallery token is expired or has less than 15 minutes remaining. Rerun authentication and release; do not retry release alone.'
                 }
 
                 $publisherManifest = '$(publisherManifest)'
